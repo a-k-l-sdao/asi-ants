@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-node_cli = { git = "https://github.com/a-k-l-sdao/rust-client.git" }
+node_cli = { git = "https://github.com/F1R3FLY-io/rust-client", branch="dev", default-features = false }
+f1r3fly-models = { package = "models", git = "https://github.com/F1R3FLY-io/f1r3node.git", branch = "rust/dev" }
+hex = "0.4"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive", "env"] }

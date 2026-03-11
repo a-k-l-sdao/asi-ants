@@ -1,4 +1,10 @@
 use clap::{Parser, Subcommand};
+use f1r3fly_models::casper::v1::deploy_service_client::DeployServiceClient;
+use f1r3fly_models::casper::v1::rho_data_response::Message as RhoDataResponseMessage;
+use f1r3fly_models::casper::DataAtNameByBlockQuery;
+use f1r3fly_models::rhoapi::expr::ExprInstance;
+use f1r3fly_models::rhoapi::g_unforgeable::UnfInstance;
+use f1r3fly_models::rhoapi::{GDeployId, GUnforgeable, Par};
 use node_cli::f1r3fly_api::F1r3flyApi;
 use std::time::Duration;
 
@@ -15,6 +21,8 @@ enum Command {
     Call(CallArgs),
     /// Get the deployId channel output for a previously submitted deploy
     Result(ResultArgs),
+    /// Get data from the deployId channel given a deploy ID and block hash
+    GetDataAtDeployId(GetDataAtDeployIdArgs),
 }
 
 #[derive(Parser)]
@@ -45,6 +53,14 @@ struct CallArgs {
     /// Prints the deploy ID and exits.
     #[arg(long)]
     deploy_only: bool,
+
+    /// Seconds between polls when waiting for block inclusion
+    #[arg(long, default_value_t = 2)]
+    poll_interval: u64,
+
+    /// Max poll attempts before giving up
+    #[arg(long, default_value_t = 60)]
+    max_attempts: u32,
 }
 
 #[derive(Parser)]
@@ -64,6 +80,20 @@ struct ResultArgs {
     max_attempts: u32,
 }
 
+#[derive(Parser)]
+struct GetDataAtDeployIdArgs {
+    /// Deploy ID hex (the signature returned when a deploy was submitted)
+    #[arg(short = 'd', long = "deploy-id")]
+    deploy_id: String,
+
+    /// Block hash containing the deploy
+    #[arg(short = 'b', long = "block-hash")]
+    block_hash: String,
+
+    #[command(flatten)]
+    node: NodeArgs,
+}
+
 #[derive(Parser, Clone)]
 struct NodeArgs {
     /// Node hostname
@@ -78,8 +108,9 @@ struct NodeArgs {
     #[arg(long, env = "ASI_HTTP_PORT")]
     http_port: Option<u16>,
 
-    /// Private key hex
-    #[arg(short = 'k', long, env = "ASI_CHAIN_PRIVATE_KEY")]
+    /// Private key hex (defaults to the standalone node dev key)
+    #[arg(short = 'k', long, env = "ASI_CHAIN_PRIVATE_KEY",
+          default_value = "5f668a7ee96d944a4494cc947e4005e172d7ab3461ee5538f1f2a45a835e9657")]
     private_key: String,
 }
 
@@ -181,6 +212,132 @@ fn print_result(deploy_id: &str, block_hash: &str, data: &[String]) {
     }
 }
 
+/// Query data sent to a deploy's `deployId` channel in a specific block.
+async fn get_data_at_deploy_id(
+    host: &str,
+    port: u16,
+    deploy_id_hex: &str,
+    block_hash: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let deploy_id_bytes =
+        hex::decode(deploy_id_hex).map_err(|e| format!("Invalid deploy ID hex: {}", e))?;
+
+    let par = Par {
+        unforgeables: vec![GUnforgeable {
+            unf_instance: Some(UnfInstance::GDeployIdBody(GDeployId {
+                sig: deploy_id_bytes.into(),
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let query = DataAtNameByBlockQuery {
+        par: Some(par),
+        block_hash: block_hash.to_string(),
+        use_pre_state_hash: false,
+    };
+
+    let mut client =
+        DeployServiceClient::connect(format!("http://{}:{}/", host, port)).await?;
+
+    let response = client.get_data_at_name(query).await?;
+
+    let message = response
+        .get_ref()
+        .message
+        .as_ref()
+        .ok_or("No response from getDataAtName")?;
+
+    match message {
+        RhoDataResponseMessage::Error(err) => {
+            Err(format!("getDataAtName error: {}", err.messages.join("; ")).into())
+        }
+        RhoDataResponseMessage::Payload(payload) => {
+            let mut results = Vec::new();
+            for par in &payload.par {
+                match extract_par_data(par) {
+                    Some(data) => results.push(data),
+                    None => results.push(format!("{:?}", par)),
+                }
+            }
+            Ok(results)
+        }
+    }
+}
+
+fn extract_par_data(par: &Par) -> Option<String> {
+    if !par.exprs.is_empty() && par.exprs[0].expr_instance.is_some() {
+        let expr = &par.exprs[0];
+        if let Some(instance) = &expr.expr_instance {
+            match instance {
+                ExprInstance::GString(s) => Some(format!("\"{}\"", s)),
+                ExprInstance::GUri(u) => Some(format!("`{}`", u)),
+                ExprInstance::GInt(i) => Some(i.to_string()),
+                ExprInstance::GBool(b) => Some(b.to_string()),
+                ExprInstance::GByteArray(bytes) => Some(format!("0x{}", hex::encode(bytes))),
+                ExprInstance::EListBody(list) => {
+                    let items: Vec<String> = list
+                        .ps
+                        .iter()
+                        .map(|p| extract_par_data(p).unwrap_or_else(|| format!("{:?}", p)))
+                        .collect();
+                    Some(format!("[{}]", items.join(", ")))
+                }
+                ExprInstance::ETupleBody(tuple) => {
+                    let items: Vec<String> = tuple
+                        .ps
+                        .iter()
+                        .map(|p| extract_par_data(p).unwrap_or_else(|| format!("{:?}", p)))
+                        .collect();
+                    Some(format!("({})", items.join(", ")))
+                }
+                ExprInstance::EMapBody(map) => {
+                    let items: Vec<String> = map
+                        .kvs
+                        .iter()
+                        .map(|kv| {
+                            let key = kv
+                                .key
+                                .as_ref()
+                                .and_then(extract_par_data)
+                                .unwrap_or_else(|| "?".to_string());
+                            let val = kv
+                                .value
+                                .as_ref()
+                                .and_then(extract_par_data)
+                                .unwrap_or_else(|| "?".to_string());
+                            format!("{}: {}", key, val)
+                        })
+                        .collect();
+                    Some(format!("{{{}}}", items.join(", ")))
+                }
+                _ => Some(format!("{:?}", instance)),
+            }
+        } else {
+            None
+        }
+    } else if !par.unforgeables.is_empty() {
+        let unf = &par.unforgeables[0];
+        match &unf.unf_instance {
+            Some(UnfInstance::GDeployIdBody(id)) => {
+                Some(format!("DeployId({})", hex::encode(&id.sig)))
+            }
+            Some(UnfInstance::GPrivateBody(p)) => {
+                Some(format!("GPrivate({})", hex::encode(&p.id)))
+            }
+            _ => Some(format!("{:?}", unf)),
+        }
+    } else if !par.sends.is_empty() {
+        Some("Send operation".to_string())
+    } else if !par.receives.is_empty() {
+        Some("Receive operation".to_string())
+    } else if !par.news.is_empty() {
+        Some("New declaration".to_string())
+    } else {
+        None
+    }
+}
+
 async fn run_call(args: CallArgs) -> Result<(), Box<dyn std::error::Error>> {
     let rho_code = build_rholang(&args.uri, &args.method, &args.args, args.no_method);
 
@@ -189,17 +346,55 @@ async fn run_call(args: CallArgs) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("--------------------");
 
     let api = F1r3flyApi::new(&args.node.private_key, &args.node.host, args.node.port);
+    let http_port = args.node.http_port();
+
+    // Submit deploy
+    let deploy_id = api.deploy(&rho_code, args.big_phlo, "rholang", -1).await?;
+    eprintln!("Deploy ID: {}", deploy_id);
 
     if args.deploy_only {
-        let deploy_id = api.deploy(&rho_code, args.big_phlo, "rholang").await?;
         println!("{}", deploy_id);
         return Ok(());
     }
 
-    let (block_hash, deploy_id, data) =
-        api.full_deploy(&rho_code, args.big_phlo, "rholang").await?;
+    // Poll for block inclusion (works with heartbeat/auto-propose)
+    eprintln!("Waiting for block inclusion...");
+    let mut block_hash: Option<String> = None;
 
-    check_deploy_error(&api, &deploy_id, args.node.http_port()).await;
+    for attempt in 1..=args.max_attempts {
+        match api.get_deploy_block_hash(&deploy_id, http_port).await {
+            Ok(Some(hash)) => {
+                eprintln!("Included in block {} (attempt {}/{})",
+                    &hash[..16.min(hash.len())], attempt, args.max_attempts);
+                block_hash = Some(hash);
+                break;
+            }
+            Ok(None) => {
+                if attempt < args.max_attempts {
+                    tokio::time::sleep(Duration::from_secs(args.poll_interval)).await;
+                }
+            }
+            Err(e) => {
+                eprintln!("Poll error: {} ({}/{})", e, attempt, args.max_attempts);
+                if attempt < args.max_attempts {
+                    tokio::time::sleep(Duration::from_secs(args.poll_interval)).await;
+                }
+            }
+        }
+    }
+
+    let block_hash = match block_hash {
+        Some(h) => h,
+        None => {
+            eprintln!("Deploy not included in any block after {} attempts", args.max_attempts);
+            std::process::exit(1);
+        }
+    };
+
+    check_deploy_error(&api, &deploy_id, http_port).await;
+
+    // Fetch deployId channel data
+    let data = get_data_at_deploy_id(&args.node.host, args.node.port, &deploy_id, &block_hash).await?;
     print_result(&deploy_id, &block_hash, &data);
     Ok(())
 }
@@ -253,11 +448,16 @@ async fn run_result(args: ResultArgs) -> Result<(), Box<dyn std::error::Error>> 
     check_deploy_error(&api, &args.deploy_id, http_port).await;
 
     // Fetch deployId channel data
-    let data = api
-        .get_data_at_deploy_id(&args.deploy_id, &block_hash)
-        .await?;
+    let data = get_data_at_deploy_id(&args.node.host, args.node.port, &args.deploy_id, &block_hash).await?;
 
     print_result(&args.deploy_id, &block_hash, &data);
+    Ok(())
+}
+
+async fn run_get_data_at_deploy_id(args: GetDataAtDeployIdArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let data = get_data_at_deploy_id(&args.node.host, args.node.port, &args.deploy_id, &args.block_hash).await?;
+
+    print_result(&args.deploy_id, &args.block_hash, &data);
     Ok(())
 }
 
@@ -267,6 +467,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Call(args) => run_call(args).await,
         Command::Result(args) => run_result(args).await,
+        Command::GetDataAtDeployId(args) => run_get_data_at_deploy_id(args).await,
     }
 }
 
